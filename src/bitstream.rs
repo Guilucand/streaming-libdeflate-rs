@@ -69,9 +69,31 @@ impl<'a, I: DeflateInput> BitStream<'a, I> {
         }
     }
 
+    pub(crate) fn restore_state(&mut self, state: BitStreamState) {
+        self.bitbuf = state.bitbuf;
+        self.bitsleft = state.bitsleft;
+    }
+
     #[inline(always)]
     pub fn bit_position(&self) -> usize {
         self.input_stream.tell_stream_pos() * 8 - (self.bitsleft as usize)
+    }
+
+    /*
+     * Whether bits past the end of the valid input were consumed.  This can only happen at the
+     * end of the stream, where the decoder reads the zero padding after the data.
+     */
+    #[inline(always)]
+    pub fn is_overrun(&self) -> bool {
+        self.bit_position() > self.input_stream.tell_stream_end() * 8
+    }
+
+    /*
+     * Whether some bits of the valid input are still to be consumed.
+     */
+    #[inline(always)]
+    pub fn has_remaining_bits(&self) -> bool {
+        self.bit_position() < self.input_stream.tell_stream_end() * 8
     }
 
     /*
@@ -254,6 +276,10 @@ mod tests {
             self.position
         }
 
+        fn tell_stream_end(&self) -> usize {
+            self.data.len()
+        }
+
         fn read<const REFILL: bool>(&mut self, _out_data: &mut [u8]) -> usize {
             unimplemented!()
         }
@@ -264,8 +290,16 @@ mod tests {
 
         fn ensure_overread_length(&mut self) {}
 
-        fn has_valid_bytes_slow(&mut self) -> bool {
+        fn available(&self) -> usize {
+            self.data.len().saturating_sub(self.position)
+        }
+
+        fn is_eof(&self) -> bool {
             true
+        }
+
+        fn ensure_available(&mut self, n: usize) -> bool {
+            self.available() >= n
         }
     }
 

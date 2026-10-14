@@ -382,6 +382,9 @@ fn decode_block_instruction<I: DeflateInput, O: DeflateOutput>(
         FastDecodeEntry::EXC_SMALLOFFSET => {
             process_entry::<true, _>(state, output_stream);
         }
+        FastDecodeEntry::EXC_INVALID_OFFSET => {
+            return Err(LibdeflateError::BadData);
+        }
         _ => {
             process_entry::<false, _>(state, output_stream);
         }
@@ -392,7 +395,77 @@ fn decode_block_instruction<I: DeflateInput, O: DeflateOutput>(
 
 pub const MAX_WRITE: usize = (DEFLATE_MAX_MATCH_LEN + (FastDecodeEntry::MAX_LITERALS as usize)) * 2;
 
+/*
+ * Maximum size of a block header: BFINAL and BTYPE, HLIT/HDIST/HCLEN, the precode lengths, then
+ * one precode symbol per codeword length.  Each symbol takes at most a 7 bit codeword, except
+ * that the last one can be a run (presym 18) with 7 extra bits overrunning the count.
+ */
+pub const MAX_BLOCK_HEADER_BITS: usize = 3
+    + 14
+    + DEFLATE_NUM_PRECODE_SYMS * 3
+    + (DEFLATE_NUM_LITLEN_SYMS + DEFLATE_NUM_OFFSET_SYMS - 1) * DEFLATE_MAX_PRE_CODEWORD_LEN
+    + DEFLATE_MAX_PRE_CODEWORD_LEN
+    + 7;
+
+/*
+ * Input bytes that a block header and the first refill of its body can read: the word refills
+ * read up to two words ahead of the consumed bits.  With this many bytes buffered a header is
+ * decoded without running past the valid input, so it never has to be resumed halfway.
+ */
+pub const MAX_BLOCK_HEADER_LOOKAHEAD: usize =
+    MAX_BLOCK_HEADER_BITS.div_ceil(8) + 2 * std::mem::size_of::<usize>();
+
+const_assert!(MAX_BLOCK_HEADER_BITS == 2321 && MAX_BLOCK_HEADER_LOOKAHEAD == 307);
+
 const UNCOMPRESSED_COPY_CHUNK_SIZE: usize = 256;
+
+enum HuffmanLoopExit {
+    EndOfBlock,
+    OutputFull,
+    // Fewer than MAX_OVERREAD bytes of input left after the current position
+    InputGuard,
+}
+
+/*
+ * Decode instructions while the input keeps its overread margin and the output has room.  Kept
+ * out of line so that the state machine around it does not take registers from the hot loop,
+ * and working on a local copy of the bit buffer, which the compiler keeps in registers while it
+ * would load and store the fields behind `tmp_data` on every instruction.
+ */
+#[inline(never)]
+fn decode_huffman_instructions<I: DeflateInput, O: DeflateOutput>(
+    tables: &LibdeflateDecodeTables,
+    tmp_data: &mut DecompressTempData<I>,
+    out_stream: &mut O,
+) -> Result<HuffmanLoopExit, LibdeflateError> {
+    let state = tmp_data.input_bitstream.save_state();
+    let mut local = DecompressTempData {
+        input_bitstream: BitStream::from_state(&mut *tmp_data.input_bitstream.input_stream, state),
+        block_type: tmp_data.block_type,
+        is_final_block: tmp_data.is_final_block,
+        fast_entry: tmp_data.fast_entry,
+    };
+
+    let exit = loop {
+        if !local.input_bitstream.input_stream.has_readable_overread() {
+            break HuffmanLoopExit::InputGuard;
+        }
+
+        if !out_stream.has_writable_length(MAX_WRITE) {
+            break HuffmanLoopExit::OutputFull;
+        }
+
+        if !decode_block_instruction::<_, _>(tables, &mut local, out_stream)? {
+            break HuffmanLoopExit::EndOfBlock;
+        }
+    };
+
+    let state = local.input_bitstream.save_state();
+    let fast_entry = local.fast_entry;
+    tmp_data.input_bitstream.restore_state(state);
+    tmp_data.fast_entry = fast_entry;
+    Ok(exit)
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum DeflateDecompressStage {
@@ -453,9 +526,20 @@ impl LibdeflateDeflateDecompressor {
         loop {
             match self.stage {
                 DeflateDecompressStage::ReadBlockHeader => {
-                    safety_check!(tmp_data.input_bitstream.input_stream.has_valid_bytes_slow());
+                    let input = &mut *tmp_data.input_bitstream.input_stream;
+                    if !input.ensure_available(MAX_BLOCK_HEADER_LOOKAHEAD) {
+                        if !input.is_eof() {
+                            self.save_tmp_data(&tmp_data);
+                            return Ok(LibdeflateDecompressResult::NeedInput);
+                        }
+                        safety_check!(tmp_data.input_bitstream.has_remaining_bits());
+                    }
 
-                    match decode_huffman_block(tables, &mut tmp_data, out_stream)? {
+                    let block = decode_huffman_block(tables, &mut tmp_data, out_stream)?;
+                    // At the end of the stream the header may have been read from the padding
+                    safety_check!(!tmp_data.input_bitstream.is_overrun());
+
+                    match block {
                         DecodeBlockResult::Huffman => {
                             self.is_final_block = tmp_data.is_final_block;
                             self.block_type = tmp_data.block_type;
@@ -476,22 +560,8 @@ impl LibdeflateDeflateDecompressor {
                 }
 
                 DeflateDecompressStage::HuffmanBody => loop {
-                    tmp_data
-                        .input_bitstream
-                        .input_stream
-                        .ensure_overread_length();
-
-                    while tmp_data
-                        .input_bitstream
-                        .input_stream
-                        .has_readable_overread()
-                    {
-                        if !out_stream.has_writable_length(MAX_WRITE) {
-                            self.save_tmp_data(&tmp_data);
-                            return Ok(LibdeflateDecompressResult::MoreData);
-                        }
-
-                        if !decode_block_instruction::<_, _>(tables, &mut tmp_data, out_stream)? {
+                    match decode_huffman_instructions(tables, &mut tmp_data, out_stream)? {
+                        HuffmanLoopExit::EndOfBlock => {
                             self.stage = if tmp_data.is_final_block {
                                 DeflateDecompressStage::Finish
                             } else {
@@ -499,22 +569,22 @@ impl LibdeflateDeflateDecompressor {
                             };
                             break;
                         }
-                    }
+                        HuffmanLoopExit::OutputFull => {
+                            self.save_tmp_data(&tmp_data);
+                            return Ok(LibdeflateDecompressResult::MoreData);
+                        }
+                        HuffmanLoopExit::InputGuard => {
+                            let input = &mut *tmp_data.input_bitstream.input_stream;
+                            // At the end of the stream the decode loop already decoded every
+                            // instruction starting in the valid input: the block is truncated.
+                            safety_check!(!input.is_eof());
 
-                    if self.stage != DeflateDecompressStage::HuffmanBody {
-                        break;
-                    }
-
-                    if !out_stream.has_writable_length(MAX_WRITE) {
-                        self.save_tmp_data(&tmp_data);
-                        return Ok(LibdeflateDecompressResult::MoreData);
-                    }
-
-                    // Invalid data or eof.  Keep the previous behavior and let
-                    // final input alignment validate the stream boundary.
-                    if !tmp_data.input_bitstream.input_stream.has_valid_bytes_slow() {
-                        self.stage = DeflateDecompressStage::Finish;
-                        break;
+                            input.ensure_overread_length();
+                            if !input.has_readable_overread() && !input.is_eof() {
+                                self.save_tmp_data(&tmp_data);
+                                return Ok(LibdeflateDecompressResult::NeedInput);
+                            }
+                        }
                     }
                 },
 
@@ -525,23 +595,20 @@ impl LibdeflateDeflateDecompressor {
                             return Ok(LibdeflateDecompressResult::MoreData);
                         }
 
-                        tmp_data
-                            .input_bitstream
-                            .input_stream
-                            .ensure_overread_length();
-
                         let copy_len = self
                             .uncompressed_remaining
                             .min(UNCOMPRESSED_COPY_CHUNK_SIZE);
                         let out_ptr = out_stream.get_output_ptr();
                         let out_slice =
                             unsafe { std::slice::from_raw_parts_mut(out_ptr, copy_len) };
-                        let copied = tmp_data
-                            .input_bitstream
-                            .input_stream
-                            .read::<true>(out_slice);
+                        let input = &mut *tmp_data.input_bitstream.input_stream;
+                        let copied = input.read::<true>(out_slice);
 
-                        safety_check!(copied != 0);
+                        if copied == 0 {
+                            safety_check!(!input.is_eof());
+                            self.save_tmp_data(&tmp_data);
+                            return Ok(LibdeflateDecompressResult::NeedInput);
+                        }
 
                         unsafe {
                             out_stream.set_output_ptr(out_ptr.add(copied));
@@ -558,6 +625,8 @@ impl LibdeflateDeflateDecompressor {
 
                 DeflateDecompressStage::Finish => {
                     tmp_data.input_bitstream.align_input()?;
+                    // The final end-of-block was decoded from the padding after the input
+                    safety_check!(!tmp_data.input_bitstream.is_overrun());
                     self.save_tmp_data(&tmp_data);
                     self.stage = DeflateDecompressStage::DrainOutput;
                 }

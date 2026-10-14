@@ -416,6 +416,13 @@ const fn odr_entry(offset_base: u16, num_extra_bits: u8) -> FastDecodeEntry {
     FastDecodeEntry::new_from_offset_and_extra_bits(offset_base, num_extra_bits)
 }
 
+/* Entry of a reserved offset symbol: the flag sends it to the slow path, which rejects it. */
+const fn reserved_odr_entry(offset_base: u16, num_extra_bits: u8) -> FastDecodeEntry {
+    let mut entry = odr_entry(offset_base, num_extra_bits);
+    entry.or_flags(FastDecodeEntry::EXC_INVALID_OFFSET);
+    entry
+}
+
 const OFFSET_DECODE_RESULTS: UncheckedArray<FastDecodeEntry, DEFLATE_NUM_OFFSET_SYMS> =
     UncheckedArray([
         odr_entry(1, 0),
@@ -448,8 +455,8 @@ const OFFSET_DECODE_RESULTS: UncheckedArray<FastDecodeEntry, DEFLATE_NUM_OFFSET_
         odr_entry(12289, 12),
         odr_entry(16385, 13),
         odr_entry(24577, 13),
-        odr_entry(32769, 14),
-        odr_entry(49153, 14),
+        reserved_odr_entry(32769, 14),
+        reserved_odr_entry(49153, 14),
     ]);
 
 const fn advance_codeword(codeword: usize, mask: usize) -> usize {

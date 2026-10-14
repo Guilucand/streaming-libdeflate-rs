@@ -30,7 +30,7 @@
 use crate::decompress_deflate::LibdeflateDeflateDecompressor;
 use crate::gzip_constants::*;
 use crate::{
-    safety_check, DeflateInput, DeflateOutput, LibdeflateDecodeTables, LibdeflateDecompressResult,
+    DeflateInput, DeflateOutput, LibdeflateDecodeTables, LibdeflateDecompressResult,
     LibdeflateError,
 };
 
@@ -47,8 +47,18 @@ use crate::{
 // }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
+enum GzipHeaderStage {
+    Fixed,
+    ExtraLen,
+    ExtraData { remaining: usize },
+    Name,
+    Comment,
+    HeaderCrc,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
 enum GzipDecompressStage {
-    Header,
+    Header(GzipHeaderStage),
     Body,
     DrainOutput,
     Trailer,
@@ -57,70 +67,139 @@ enum GzipDecompressStage {
 
 pub struct LibdeflateGzipDecompressor {
     stage: GzipDecompressStage,
+    flags: u8,
     deflate: LibdeflateDeflateDecompressor,
 }
 
 impl LibdeflateGzipDecompressor {
     pub fn new() -> Self {
         Self {
-            stage: GzipDecompressStage::Header,
+            stage: GzipDecompressStage::Header(GzipHeaderStage::Fixed),
+            flags: 0,
             deflate: LibdeflateDeflateDecompressor::new(),
         }
     }
 
-    fn read_header<I: DeflateInput>(in_stream: &mut I) -> Result<(), LibdeflateError> {
-        /* ID1 */
-        if in_stream.read_byte::<true>() != GZIP_ID1 {
-            return Err(LibdeflateError::BadData);
+    /* Whether `n` bytes are available, or more input is needed.  At EOF the stream is truncated. */
+    fn ensure_bytes<I: DeflateInput>(in_stream: &mut I, n: usize) -> Result<bool, LibdeflateError> {
+        if in_stream.ensure_available(n) {
+            Ok(true)
+        } else if in_stream.is_eof() {
+            Err(LibdeflateError::BadData)
+        } else {
+            Ok(false)
         }
-        /* ID2 */
-        if in_stream.read_byte::<true>() != GZIP_ID2 {
-            return Err(LibdeflateError::BadData);
-        }
-        /* CM */
-        if in_stream.read_byte::<true>() != GZIP_CM_DEFLATE {
-            return Err(LibdeflateError::BadData);
-        }
-        let flg = in_stream.read_byte::<true>();
+    }
 
-        /* MTIME */
-        in_stream.move_stream_pos::<true>(4);
-        safety_check!(in_stream.has_valid_bytes_slow());
-        /* XFL */
-        in_stream.move_stream_pos::<true>(1);
-        safety_check!(in_stream.has_valid_bytes_slow());
-        /* OS */
-        in_stream.move_stream_pos::<true>(1);
-        safety_check!(in_stream.has_valid_bytes_slow());
+    /* Skip a zero terminated field, returning false if more input is needed to find its end. */
+    fn skip_zero_terminated<I: DeflateInput>(in_stream: &mut I) -> Result<bool, LibdeflateError> {
+        while Self::ensure_bytes(in_stream, 1)? {
+            if in_stream.read_byte::<true>() == 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 
-        if (flg & GZIP_FRESERVED) != 0 {
-            return Err(LibdeflateError::BadData);
+    /*
+     * Parse the header as far as the buffered input allows, resuming from the current header
+     * stage.  Returns false if more input is needed.
+     */
+    fn read_header<I: DeflateInput>(
+        &mut self,
+        in_stream: &mut I,
+        mut stage: GzipHeaderStage,
+    ) -> Result<bool, LibdeflateError> {
+        loop {
+            stage = match stage {
+                GzipHeaderStage::Fixed => {
+                    if !Self::ensure_bytes(in_stream, GZIP_MIN_HEADER_SIZE)? {
+                        break;
+                    }
+                    /* ID1 */
+                    if in_stream.read_byte::<true>() != GZIP_ID1 {
+                        return Err(LibdeflateError::BadData);
+                    }
+                    /* ID2 */
+                    if in_stream.read_byte::<true>() != GZIP_ID2 {
+                        return Err(LibdeflateError::BadData);
+                    }
+                    /* CM */
+                    if in_stream.read_byte::<true>() != GZIP_CM_DEFLATE {
+                        return Err(LibdeflateError::BadData);
+                    }
+                    self.flags = in_stream.read_byte::<true>();
+
+                    /* MTIME, XFL, OS */
+                    in_stream.move_stream_pos::<true>(6);
+
+                    if (self.flags & GZIP_FRESERVED) != 0 {
+                        return Err(LibdeflateError::BadData);
+                    }
+                    GzipHeaderStage::ExtraLen
+                }
+
+                /* Extra field */
+                GzipHeaderStage::ExtraLen => {
+                    if (self.flags & GZIP_FEXTRA) == 0 {
+                        GzipHeaderStage::Name
+                    } else {
+                        if !Self::ensure_bytes(in_stream, 2)? {
+                            break;
+                        }
+                        GzipHeaderStage::ExtraData {
+                            remaining: in_stream.read_le_u16::<true>() as usize,
+                        }
+                    }
+                }
+
+                GzipHeaderStage::ExtraData { mut remaining } => {
+                    while remaining > 0 {
+                        if !Self::ensure_bytes(in_stream, 1)? {
+                            self.stage = GzipDecompressStage::Header(GzipHeaderStage::ExtraData {
+                                remaining,
+                            });
+                            return Ok(false);
+                        }
+                        let skipped = remaining.min(in_stream.available());
+                        in_stream.move_stream_pos::<true>(skipped as isize);
+                        remaining -= skipped;
+                    }
+                    GzipHeaderStage::Name
+                }
+
+                /* Original file name (zero terminated) */
+                GzipHeaderStage::Name => {
+                    if (self.flags & GZIP_FNAME) != 0 && !Self::skip_zero_terminated(in_stream)? {
+                        break;
+                    }
+                    GzipHeaderStage::Comment
+                }
+
+                /* File comment (zero terminated) */
+                GzipHeaderStage::Comment => {
+                    if (self.flags & GZIP_FCOMMENT) != 0 && !Self::skip_zero_terminated(in_stream)?
+                    {
+                        break;
+                    }
+                    GzipHeaderStage::HeaderCrc
+                }
+
+                /* CRC16 for gzip header */
+                GzipHeaderStage::HeaderCrc => {
+                    if (self.flags & GZIP_FHCRC) != 0 {
+                        if !Self::ensure_bytes(in_stream, 2)? {
+                            break;
+                        }
+                        in_stream.move_stream_pos::<true>(2);
+                    }
+                    return Ok(true);
+                }
+            };
         }
 
-        /* Extra field */
-        if (flg & GZIP_FEXTRA) != 0 {
-            let xlen = in_stream.read_le_u16::<true>();
-            in_stream.move_stream_pos::<true>(xlen as isize);
-            safety_check!(in_stream.has_valid_bytes_slow());
-        }
-
-        /* Original file name (zero terminated) */
-        if (flg & GZIP_FNAME) != 0 {
-            while in_stream.read_byte::<true>() != 0 {}
-        }
-
-        /* File comment (zero terminated) */
-        if (flg & GZIP_FCOMMENT) != 0 {
-            while in_stream.read_byte::<true>() != 0 {}
-        }
-
-        /* CRC16 for gzip header */
-        if (flg & GZIP_FHCRC) != 0 {
-            in_stream.move_stream_pos::<true>(2);
-            safety_check!(in_stream.has_valid_bytes_slow());
-        }
-
-        Ok(())
+        self.stage = GzipDecompressStage::Header(stage);
+        Ok(false)
     }
 
     pub fn decompress<I: DeflateInput, O: DeflateOutput>(
@@ -131,19 +210,19 @@ impl LibdeflateGzipDecompressor {
     ) -> Result<LibdeflateDecompressResult, LibdeflateError> {
         loop {
             match self.stage {
-                GzipDecompressStage::Header => {
-                    Self::read_header(in_stream)?;
+                GzipDecompressStage::Header(header_stage) => {
+                    if !self.read_header(in_stream, header_stage)? {
+                        return Ok(LibdeflateDecompressResult::NeedInput);
+                    }
                     self.stage = GzipDecompressStage::Body;
                 }
 
                 GzipDecompressStage::Body => {
                     match self.deflate.decompress(d, in_stream, out_stream)? {
-                        LibdeflateDecompressResult::MoreData => {
-                            return Ok(LibdeflateDecompressResult::MoreData);
-                        }
                         LibdeflateDecompressResult::EndOfStream => {
                             self.stage = GzipDecompressStage::DrainOutput;
                         }
+                        result => return Ok(result),
                     }
                 }
 
@@ -155,6 +234,11 @@ impl LibdeflateGzipDecompressor {
                 }
 
                 GzipDecompressStage::Trailer => {
+                    // Checked first: finishing the member resets the output checksum
+                    if !Self::ensure_bytes(in_stream, GZIP_FOOTER_SIZE)? {
+                        return Ok(LibdeflateDecompressResult::NeedInput);
+                    }
+
                     let result = out_stream
                         .finish_member()
                         .map_err(|_| LibdeflateError::InsufficientSpace)?;

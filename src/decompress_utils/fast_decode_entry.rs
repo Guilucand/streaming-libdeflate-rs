@@ -55,6 +55,10 @@ impl FastDecodeEntry {
     /// Is the end of a block
     pub const EXC_END_OF_BLOCK: u8 = 0b0000_0111;
 
+    /// Offset symbols 30 and 31, reserved by DEFLATE: decoding one is an error, as their distances
+    /// would reach past the 32 KiB window kept before the output
+    pub const EXC_INVALID_OFFSET: u8 = 0b0100_0000;
+
     pub const DEFAULT: FastDecodeEntry = FastDecodeEntry {
         bits: 0,
         flags: 0,

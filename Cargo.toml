@@ -1,6 +1,6 @@
 [package]
 name = "streaming-libdeflate-rs"
-version = "0.2.5"
+version = "0.3.0"
 authors = ["Andrea Cracco <guilucand@gmail.com>"]
 edition = "2021"
 categories = []
@@ -22,3 +22,4 @@ path = "src/bin/gzipd.rs"
 
 [dev-dependencies]
 rayon = "1.10.0"
+flate2 = "1.1"
