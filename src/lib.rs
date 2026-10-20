@@ -91,7 +91,8 @@ pub trait DeflateInput {
     fn read<const REFILL: bool>(&mut self, out_data: &mut [u8]) -> usize;
     // Try to have at least `Self::MAX_OVERREAD` bytes of valid data after the current position
     fn ensure_overread_length(&mut self);
-    // Check if the stream buffer has at least Self::MAX_OVERREAD bytes remaining with either valid data or eof data
+    // Check if the stream buffer has at least Self::MAX_OVERREAD bytes of valid data after the
+    // current position, also at eof: an instruction decoded from there cannot run past the end
     fn has_readable_overread(&self) -> bool;
     // Number of valid bytes after the current position, without refilling
     fn available(&self) -> usize;
@@ -990,6 +991,42 @@ mod tests {
                 ),
                 "len {len}"
             );
+        }
+    }
+
+    /// A stream cut anywhere fails without writing a byte that is not data: an instruction
+    /// that runs past the end of the input, into the zero padding after it, is rejected before
+    /// its bytes are written.
+    #[test]
+    fn truncated_streams_write_only_their_data() {
+        let data = sample_data(5_000, 13);
+        let deflate = deflate_compress(&data);
+        for cut in 1..deflate.len() {
+            for buf_size in [1024, 4096] {
+                let mut input = input_from_bytes(&deflate[..cut], buf_size);
+                let mut output = DeflateChunkedBufferOutput::new(MAX_WRITE * 2);
+                let mut tables = libdeflate_alloc_decode_tables();
+                let mut decompressor = LibdeflateDeflateDecompressor::new();
+                let mut decoded = Vec::new();
+                let result = loop {
+                    match decompressor.decompress(&mut tables, &mut input, &mut output) {
+                        Ok(LibdeflateDecompressResult::MoreData) => {
+                            consume_output(&mut output, &mut decoded)
+                        }
+                        result => break result,
+                    }
+                };
+                consume_output(&mut output, &mut decoded);
+                assert!(
+                    matches!(result, Err(LibdeflateError::BadData)),
+                    "cut {cut}, buffer {buf_size}"
+                );
+                assert!(
+                    data.starts_with(&decoded),
+                    "cut {cut}, buffer {buf_size}: {} bytes written, not all of them data",
+                    decoded.len()
+                );
+            }
         }
     }
 

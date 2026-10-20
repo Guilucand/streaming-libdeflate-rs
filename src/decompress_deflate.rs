@@ -229,8 +229,13 @@ fn init_block_instruction<I: DeflateInput>(
         tables.fast_decode_table[tmp_data.input_bitstream.bits(FAST_TABLEBITS) as usize];
 }
 
+/*
+ * Decode one or two entries of a Huffman block and write their bytes.  CHECKED rejects an
+ * entry that read bits past the end of the input, from the zero padding after it, before its
+ * bytes are written: only needed in the last MAX_OVERREAD bytes of the input.
+ */
 #[inline(always)]
-fn decode_block_instruction<I: DeflateInput, O: DeflateOutput>(
+fn decode_block_instruction<I: DeflateInput, O: DeflateOutput, const CHECKED: bool>(
     tables: &LibdeflateDecodeTables,
     tmp_data: &mut DecompressTempData<I>,
     output_stream: &mut O,
@@ -252,6 +257,9 @@ fn decode_block_instruction<I: DeflateInput, O: DeflateOutput>(
         tmp_data.fast_entry =
             tables.fast_decode_table[tmp_data.input_bitstream.bits(FAST_TABLEBITS) as usize];
 
+        if CHECKED {
+            safety_check!(!tmp_data.input_bitstream.is_overrun());
+        }
         process_entry::<false, _>(state, output_stream);
 
         if likely(tmp_data.fast_entry.get_flags() == 0) {
@@ -273,6 +281,9 @@ fn decode_block_instruction<I: DeflateInput, O: DeflateOutput>(
                 tables.fast_decode_table[tmp_data.input_bitstream.bits(FAST_TABLEBITS) as usize];
             tmp_data.input_bitstream.force_ensure_bits();
 
+            if CHECKED {
+                safety_check!(!tmp_data.input_bitstream.is_overrun());
+            }
             process_entry::<false, _>(state, output_stream);
 
             return Ok(true);
@@ -378,6 +389,9 @@ fn decode_block_instruction<I: DeflateInput, O: DeflateOutput>(
         tables.fast_decode_table[tmp_data.input_bitstream.bits(FAST_TABLEBITS) as usize];
     tmp_data.input_bitstream.force_ensure_bits();
 
+    if CHECKED {
+        safety_check!(!tmp_data.input_bitstream.is_overrun());
+    }
     match state.entry.get_copy_flags() {
         FastDecodeEntry::EXC_SMALLOFFSET => {
             process_entry::<true, _>(state, output_stream);
@@ -431,9 +445,12 @@ enum HuffmanLoopExit {
  * out of line so that the state machine around it does not take registers from the hot loop,
  * and working on a local copy of the bit buffer, which the compiler keeps in registers while it
  * would load and store the fields behind `tmp_data` on every instruction.
+ *
+ * CHECKED decodes the last bytes of a finished input, without the margin: every entry is
+ * checked for bits read past the end instead, and decoding stops at the first such bit.
  */
 #[inline(never)]
-fn decode_huffman_instructions<I: DeflateInput, O: DeflateOutput>(
+fn decode_huffman_instructions<I: DeflateInput, O: DeflateOutput, const CHECKED: bool>(
     tables: &LibdeflateDecodeTables,
     tmp_data: &mut DecompressTempData<I>,
     out_stream: &mut O,
@@ -447,7 +464,9 @@ fn decode_huffman_instructions<I: DeflateInput, O: DeflateOutput>(
     };
 
     let exit = loop {
-        if !local.input_bitstream.input_stream.has_readable_overread() {
+        if CHECKED {
+            safety_check!(!local.input_bitstream.is_overrun());
+        } else if !local.input_bitstream.input_stream.has_readable_overread() {
             break HuffmanLoopExit::InputGuard;
         }
 
@@ -455,7 +474,7 @@ fn decode_huffman_instructions<I: DeflateInput, O: DeflateOutput>(
             break HuffmanLoopExit::OutputFull;
         }
 
-        if !decode_block_instruction::<_, _>(tables, &mut local, out_stream)? {
+        if !decode_block_instruction::<_, _, CHECKED>(tables, &mut local, out_stream)? {
             break HuffmanLoopExit::EndOfBlock;
         }
     };
@@ -560,7 +579,24 @@ impl LibdeflateDeflateDecompressor {
                 }
 
                 DeflateDecompressStage::HuffmanBody => loop {
-                    match decode_huffman_instructions(tables, &mut tmp_data, out_stream)? {
+                    // An instruction from the last MAX_OVERREAD bytes of a finished input can
+                    // run past its end, into the zero padding: those are decoded checked
+                    let input = &*tmp_data.input_bitstream.input_stream;
+                    let at_end = input.is_eof() && !input.has_readable_overread();
+                    let exit = if at_end {
+                        decode_huffman_instructions::<_, _, true>(
+                            tables,
+                            &mut tmp_data,
+                            out_stream,
+                        )?
+                    } else {
+                        decode_huffman_instructions::<_, _, false>(
+                            tables,
+                            &mut tmp_data,
+                            out_stream,
+                        )?
+                    };
+                    match exit {
                         HuffmanLoopExit::EndOfBlock => {
                             self.stage = if tmp_data.is_final_block {
                                 DeflateDecompressStage::Finish
@@ -575,10 +611,7 @@ impl LibdeflateDeflateDecompressor {
                         }
                         HuffmanLoopExit::InputGuard => {
                             let input = &mut *tmp_data.input_bitstream.input_stream;
-                            // At the end of the stream the decode loop already decoded every
-                            // instruction starting in the valid input: the block is truncated.
-                            safety_check!(!input.is_eof());
-
+                            // At the end of the input the rest of the block is decoded checked
                             input.ensure_overread_length();
                             if !input.has_readable_overread() && !input.is_eof() {
                                 self.save_tmp_data(&tmp_data);

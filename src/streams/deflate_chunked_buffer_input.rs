@@ -11,10 +11,6 @@ pub const MIN_INPUT_BUFFER_SIZE: usize = 1024;
 /// A block header parsed at EOF can read up to a word past the end plus its whole lookahead.
 const INPUT_PAD: usize = MAX_BLOCK_HEADER_LOOKAHEAD + 2 * size_of::<usize>();
 
-/// At EOF the bit buffer can still hold real bits while the position is up to a word past the
-/// end, so decoding continues on the zero padding until then.
-const EOF_POSITION_SLACK: usize = size_of::<usize>();
-
 const_assert!(MIN_INPUT_BUFFER_SIZE >= MAX_BLOCK_HEADER_LOOKAHEAD + 2 * size_of::<usize>());
 
 /// Input buffer fed either by a read function (pull) or by `push_input` (push).
@@ -27,7 +23,8 @@ pub struct DeflateChunkedBufferInput<'a> {
     global_position_offset: usize,
     position: usize,
     end_position: usize,
-    // Exclusive: the position is readable with overread while below this value
+    // Exclusive: the position is readable with overread while below this value, with
+    // MAX_OVERREAD bytes of valid data after it, also at EOF
     overread_position_limit: usize,
     eof: bool,
     func: Option<Box<dyn FnMut(&mut [u8]) -> usize + 'a>>,
@@ -92,11 +89,7 @@ impl<'a> DeflateChunkedBufferInput<'a> {
     }
 
     fn update_limit(&mut self) {
-        self.overread_position_limit = if self.eof {
-            self.end_position + EOF_POSITION_SLACK
-        } else {
-            (self.end_position + 1).saturating_sub(Self::MAX_OVERREAD)
-        };
+        self.overread_position_limit = (self.end_position + 1).saturating_sub(Self::MAX_OVERREAD);
     }
 
     fn set_eof(&mut self) {
