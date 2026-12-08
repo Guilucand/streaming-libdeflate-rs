@@ -169,22 +169,24 @@ fn process_entry<const SINGLE_BYTES: bool, O: DeflateOutput>(
                     dst = dst.add(1);
                     remaining -= 8;
                 }
-            }
+            } else {
+                // Only when the RLE path above did not run: falling through from it restarted
+                // the copy at its advanced dst and wrote up to twice the length.
+                let mut remaining = length as isize;
+                let mut src = src as *const u8;
+                let mut dst = dst as *mut u8;
+                loop {
+                    copy_word_unaligned(src as *const u64, dst as *mut u64);
+                    src = src.add(state.offset);
+                    dst = dst.add(state.offset);
+                    copy_word_unaligned(src as *const u64, dst as *mut u64);
+                    src = src.add(state.offset);
+                    dst = dst.add(state.offset);
 
-            let mut remaining = length as isize;
-            let mut src = src as *const u8;
-            let mut dst = dst as *mut u8;
-            loop {
-                copy_word_unaligned(src as *const u64, dst as *mut u64);
-                src = src.add(state.offset);
-                dst = dst.add(state.offset);
-                copy_word_unaligned(src as *const u64, dst as *mut u64);
-                src = src.add(state.offset);
-                dst = dst.add(state.offset);
-
-                remaining -= (state.offset * 2) as isize;
-                if remaining <= 0 {
-                    break;
+                    remaining -= (state.offset * 2) as isize;
+                    if remaining <= 0 {
+                        break;
+                    }
                 }
             }
         } else {

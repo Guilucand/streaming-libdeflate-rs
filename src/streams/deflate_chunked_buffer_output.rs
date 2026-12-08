@@ -46,6 +46,8 @@ impl<'a> DeflateChunkedBufferOutput<'a> {
         }
 
         let consumed_index = Self::MAX_LOOK_BACK + consumed_offset;
+        // Consuming more than the pending output would wrap remaining_bytes below.
+        assert!(consumed_index <= last_index);
 
         self.crc32
             .update(&self.buffer[Self::MAX_LOOK_BACK..consumed_index]);
@@ -72,7 +74,8 @@ impl<'a> DeflateChunkedBufferOutput<'a> {
 impl<'a> DeflateOutput for DeflateChunkedBufferOutput<'a> {
     #[inline(always)]
     fn has_writable_length(&mut self, length: usize) -> bool {
-        unsafe { self.current_ptr.add(length) <= self.last_usable_ptr }
+        // Compared as addresses: current_ptr + length may lie past the allocation.
+        (self.current_ptr as usize).wrapping_add(length) <= self.last_usable_ptr as usize
     }
 
     #[inline(always)]
