@@ -10,7 +10,6 @@ repository = "https://github.com/Guilucand/streaming-libdeflate-rs"
 
 [dependencies]
 crc32fast = "1.4.2"
-filebuffer = "1.0.0"
 static_assertions = "1.1.0"
 structopt = "0.3.26"
 nightly-quirks = "0.1.4"
